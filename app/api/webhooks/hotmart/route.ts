@@ -1,4 +1,5 @@
 import { NextResponse, after } from "next/server";
+import { timingSafeEqual } from "node:crypto";
 
 import { createAdminClient } from "@/lib/supabase/admin";
 import { hotmartWebhookSchema } from "@/lib/validations/hotmart";
@@ -216,6 +217,12 @@ async function handlePurchaseEvent(
           eventName: "Purchase",
           eventId,
           eventTime,
+          // IP/user-agent/landing guardados no visitante na primeira
+          // visita — sem eles o Purchase servidor perde qualidade de
+          // match (EMQ) mesmo com fbc/fbp/email presentes.
+          eventSourceUrl: visitor?.landing_page ?? null,
+          clientIpAddress: visitor?.ip ?? null,
+          clientUserAgent: visitor?.user_agent ?? null,
           fbp: visitor?.fbp ?? null,
           fbc: visitor?.fbc ?? null,
           externalId: visitor?.id ?? transactionId,
@@ -310,7 +317,15 @@ export async function POST(request: Request) {
   // valor da env var na Vercel (ou no header/body vindo da Hotmart) faz
   // essa comparação falhar de um jeito invisível, sem nenhuma pista de
   // que os valores "parecem" iguais.
-  if (expectedToken && receivedToken !== expectedToken) {
+  // Comparação em tempo constante quando os tamanhos batem — evita
+  // vazar o token por timing. Sem HOTMART_HOTTOK configurada o webhook
+  // segue aceitando (compatibilidade), mas isso deve ser tratado como
+  // pendência de segurança: em produção ela está configurada.
+  const tokenMatches =
+    expectedToken !== undefined &&
+    receivedToken.length === expectedToken.length &&
+    timingSafeEqual(Buffer.from(receivedToken), Buffer.from(expectedToken));
+  if (expectedToken && !tokenMatches) {
     const headerNames = Array.from(request.headers.keys()).join(", ");
     await logWebhook(
       supabase,

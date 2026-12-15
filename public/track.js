@@ -147,8 +147,27 @@
   }
 
   // ── envio de eventos ────────────────────────────────────────────────
+  // Deduplicação com o pixel do navegador: a página pode gerar o
+  // event_id antes (window.__ktrkEventIds = { PageView: "<uuid>" }) e
+  // disparar o fbq com { eventID: mesmo uuid }; aqui consumimos o
+  // mesmo ID pro evento servidor, e a Meta deduplica em vez de contar
+  // em dobro. Sem ID compartilhado, gera um próprio como antes.
+  function sharedEventId(eventName) {
+    try {
+      var ids = window.__ktrkEventIds;
+      if (ids && typeof ids[eventName] === "string" && ids[eventName]) {
+        var id = ids[eventName];
+        delete ids[eventName];
+        return id;
+      }
+    } catch (e) {
+      /* segue com ID próprio */
+    }
+    return null;
+  }
+
   function send(eventName, customData) {
-    var eventId = uuid();
+    var eventId = sharedEventId(eventName) || uuid();
     window.trk.lastEventId = eventId;
 
     var payload = {
