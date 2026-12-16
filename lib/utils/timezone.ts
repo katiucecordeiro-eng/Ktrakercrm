@@ -43,9 +43,20 @@ export function dateStringInTimezone(date: Date, timeZone: string = DEFAULT_TIME
   return `${wall.getUTCFullYear()}-${month}-${day}`;
 }
 
+// Offset do fuso no instante informado. `wallClockAsUtc` trunca os
+// milissegundos (Intl só devolve até segundos), então o instante de
+// referência também precisa ser truncado — sem isso o offset carrega
+// -ms e startOfDay devolve meia-noite + ms. Era o resíduo do bug de
+// "ontem": endOfDay(ontem) caía alguns ms DEPOIS da meia-noite de hoje,
+// a data civil do limite virava hoje e os cards somavam o dia atual.
+function timezoneOffsetMs(date: Date, wall: Date): number {
+  const dateTruncatedMs = Math.floor(date.getTime() / 1000) * 1000;
+  return wall.getTime() - dateTruncatedMs;
+}
+
 export function startOfDayInTimezone(date: Date, timeZone: string = DEFAULT_TIMEZONE): Date {
   const wall = wallClockAsUtc(date, timeZone);
-  const offsetMs = wall.getTime() - date.getTime();
+  const offsetMs = timezoneOffsetMs(date, wall);
   const midnightWall = Date.UTC(wall.getUTCFullYear(), wall.getUTCMonth(), wall.getUTCDate());
   return new Date(midnightWall - offsetMs);
 }
@@ -56,7 +67,7 @@ export function endOfDayInTimezone(date: Date, timeZone: string = DEFAULT_TIMEZO
 
 export function startOfMonthInTimezone(date: Date, timeZone: string = DEFAULT_TIMEZONE): Date {
   const wall = wallClockAsUtc(date, timeZone);
-  const offsetMs = wall.getTime() - date.getTime();
+  const offsetMs = timezoneOffsetMs(date, wall);
   const firstOfMonthWall = Date.UTC(wall.getUTCFullYear(), wall.getUTCMonth(), 1);
   return new Date(firstOfMonthWall - offsetMs);
 }
