@@ -16,6 +16,12 @@ export type ReportFilters = {
   since: Date;
   until: Date;
   granularity: Granularity;
+  // Fuso usado pra calcular since/until (da oferta selecionada, ou o
+  // padrão em "todas as ofertas") — necessário pra converter os limites
+  // em datas civis ao filtrar as views diárias, que agrupam por dia
+  // local. Sem isso o filtro de data caía em UTC e incluía o dia
+  // seguinte nos totais de períodos fechados.
+  timezone: string;
 };
 
 export type KpiSummary = {

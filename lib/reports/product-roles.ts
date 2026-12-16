@@ -41,6 +41,47 @@ export async function getProductRoles(
   }));
 }
 
+// Índice oferta -> produtos principais configurados, pra contagem de
+// pedidos: order bump/upsell/downsell é item do mesmo pedido, não uma
+// venda nova — contar cada linha de `sales` inflava vendas, ticket e
+// CPA (ex.: 1 pedido com 2 bumps aparecia como 3 vendas). Receita
+// continua somando todos os itens; só a CONTAGEM usa este índice.
+export type PrincipalProductsByOffer = Map<string, Set<string>>;
+
+export async function getPrincipalProductsByOffer(
+  supabase: SupabaseClient,
+  offerId: string | null,
+): Promise<PrincipalProductsByOffer> {
+  let query = supabase
+    .from("offer_product_roles")
+    .select("offer_id, hotmart_product_id")
+    .eq("role", "principal");
+  if (offerId) query = query.eq("offer_id", offerId);
+  const { data } = await query;
+
+  const index: PrincipalProductsByOffer = new Map();
+  for (const row of (data as { offer_id: string; hotmart_product_id: string }[] | null) ?? []) {
+    const set = index.get(row.offer_id) ?? new Set<string>();
+    set.add(String(row.hotmart_product_id));
+    index.set(row.offer_id, set);
+  }
+  return index;
+}
+
+// Uma linha de `sales` conta como pedido/venda se for do produto
+// principal da oferta. Fallback: oferta sem nenhum principal
+// configurado conta tudo, pra não zerar as telas de ofertas que ainda
+// não tiveram os papéis definidos.
+export function countsAsOrder(
+  principalByOffer: PrincipalProductsByOffer,
+  offerId: string,
+  productId: string | null | undefined,
+): boolean {
+  const principals = principalByOffer.get(offerId);
+  if (!principals || principals.size === 0) return true;
+  return productId != null && principals.has(String(productId));
+}
+
 // Taxa de order bump/upsell como APROXIMAÇÃO: conta vendas por produto no
 // período e divide pelo total do produto principal — não segue o link
 // transação-a-transação da Hotmart (`order_bump.parent_purchase_transaction`,

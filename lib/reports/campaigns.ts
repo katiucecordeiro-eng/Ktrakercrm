@@ -4,15 +4,13 @@ import { computeAdMetrics } from "./queries";
 import { resolveCampaignId, type RealCampaignInfo } from "./attribution";
 import { buildFunnelSteps } from "./funnel-utils";
 import { extractIdFromUtm } from "@/lib/hotmart/extract";
+import { countsAsOrder, getPrincipalProductsByOffer } from "./product-roles";
+import { dateStringInTimezone } from "@/lib/utils/timezone";
 import type { CampaignAdRow, CampaignRow, FunnelStep, ReportFilters, RoasPoint } from "./types";
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any -- builder do supabase-js
 function applyOfferFilter(query: any, offerId: string | null): any {
   return offerId ? query.eq("offer_id", offerId) : query;
-}
-
-function isoDate(date: Date) {
-  return date.toISOString().slice(0, 10);
 }
 
 type AdSpendRow = {
@@ -32,6 +30,7 @@ type AdSpendRow = {
 
 type SaleAttributionRow = {
   offer_id: string;
+  product_id: string | null;
   campaign_id: string | null;
   adset_id: string | null;
   ad_id: string | null;
@@ -101,8 +100,8 @@ async function fetchAdSpendRows(
       .select(
         "offer_id, campaign_id, campaign_name, adset_id, adset_name, ad_id, ad_name, spend, clicks, impressions, reach, meta_initiate_checkout",
       )
-      .gte("date", isoDate(filters.since))
-      .lte("date", isoDate(filters.until)),
+      .gte("date", dateStringInTimezone(filters.since, filters.timezone))
+      .lte("date", dateStringInTimezone(filters.until, filters.timezone)),
     filters.offerId,
   );
   const { data } = await query;
@@ -116,7 +115,7 @@ async function fetchApprovedSales(
   const query = applyOfferFilter(
     supabase
       .from("sales")
-      .select("offer_id, campaign_id, adset_id, ad_id, utm_campaign, gross_value")
+      .select("offer_id, product_id, campaign_id, adset_id, ad_id, utm_campaign, gross_value")
       .eq("status", "approved")
       .gte("approved_at", filters.since.toISOString())
       .lte("approved_at", filters.until.toISOString()),
@@ -135,7 +134,7 @@ async function fetchAllSalesInPeriod(
   const query = applyOfferFilter(
     supabase
       .from("sales")
-      .select("offer_id, campaign_id, adset_id, ad_id, utm_campaign, gross_value")
+      .select("offer_id, product_id, campaign_id, adset_id, ad_id, utm_campaign, gross_value")
       .gte("created_at", filters.since.toISOString())
       .lte("created_at", filters.until.toISOString()),
     filters.offerId,
@@ -193,11 +192,12 @@ export async function getCampaignsFullTable(
   supabase: SupabaseClient,
   filters: ReportFilters,
 ): Promise<{ rows: CampaignRow[]; unattributedRevenue: number; unattributedCount: number }> {
-  const [adSpendRows, sales, manualMappings, events] = await Promise.all([
+  const [adSpendRows, sales, manualMappings, events, principalByOffer] = await Promise.all([
     fetchAdSpendRows(supabase, filters),
     fetchApprovedSales(supabase, filters),
     fetchManualMappings(supabase, filters),
     fetchFunnelEvents(supabase, filters),
+    getPrincipalProductsByOffer(supabase, filters.offerId),
   ]);
 
   const campaigns = new Map<string, CampaignAcc>();
@@ -255,11 +255,14 @@ export async function getCampaignsFullTable(
 
   for (const sale of sales) {
     const revenue = Number(sale.gross_value ?? 0);
+    // Receita soma todos os itens; contagem é de pedidos (só produto
+    // principal — bump/upsell é item do mesmo pedido).
+    const isOrder = countsAsOrder(principalByOffer, sale.offer_id, sale.product_id);
     const resolvedCampaignId = resolveSaleCampaignId(sale, realCampaigns, manualMappings);
 
     if (!resolvedCampaignId) {
       unattributedRevenue += revenue;
-      unattributedCount += 1;
+      if (isOrder) unattributedCount += 1;
       continue;
     }
 
@@ -267,7 +270,7 @@ export async function getCampaignsFullTable(
     const campaign = campaigns.get(campaignKey);
     if (!campaign) {
       unattributedRevenue += revenue;
-      unattributedCount += 1;
+      if (isOrder) unattributedCount += 1;
       continue;
     }
 
@@ -278,13 +281,13 @@ export async function getCampaignsFullTable(
     const exactAd = exactAdset && sale.ad_id ? exactAdset.ads.get(sale.ad_id) : undefined;
 
     campaign.revenue += revenue;
-    campaign.salesCount += 1;
+    if (isOrder) campaign.salesCount += 1;
     if (exactAdset) {
       exactAdset.revenue += revenue;
-      exactAdset.salesCount += 1;
+      if (isOrder) exactAdset.salesCount += 1;
       if (exactAd) {
         exactAd.revenue += revenue;
-        exactAd.salesCount += 1;
+        if (isOrder) exactAd.salesCount += 1;
       }
     }
   }
@@ -414,8 +417,8 @@ export async function getRoasTimeSeries(
     supabase
       .from("daily_metrics")
       .select("date, ad_spend, net_commission")
-      .gte("date", isoDate(filters.since))
-      .lte("date", isoDate(filters.until)),
+      .gte("date", dateStringInTimezone(filters.since, filters.timezone))
+      .lte("date", dateStringInTimezone(filters.until, filters.timezone)),
     filters.offerId,
   );
   const { data } = await query;
@@ -453,13 +456,15 @@ export async function getCampaignFunnel(
   filters: ReportFilters,
   campaignId: string,
 ): Promise<FunnelStep[]> {
-  const [adSpendRows, allSales, approvedSales, manualMappings, events] = await Promise.all([
-    fetchAdSpendRows(supabase, filters),
-    fetchAllSalesInPeriod(supabase, filters),
-    fetchApprovedSales(supabase, filters),
-    fetchManualMappings(supabase, filters),
-    fetchFunnelEvents(supabase, filters),
-  ]);
+  const [adSpendRows, allSales, approvedSales, manualMappings, events, principalByOffer] =
+    await Promise.all([
+      fetchAdSpendRows(supabase, filters),
+      fetchAllSalesInPeriod(supabase, filters),
+      fetchApprovedSales(supabase, filters),
+      fetchManualMappings(supabase, filters),
+      fetchFunnelEvents(supabase, filters),
+      getPrincipalProductsByOffer(supabase, filters.offerId),
+    ]);
 
   const realCampaigns = new Map<string, RealCampaignInfo>();
   let clicks = 0;
@@ -488,13 +493,16 @@ export async function getCampaignFunnel(
   }
   const initiateCheckout = metaInitiateCheckout > 0 ? metaInitiateCheckout : trackedInitiateCheckout;
 
+  // Pedidos (só produto principal), não itens — mesma regra do funil geral.
   let initiatedSales = 0;
   for (const sale of allSales) {
+    if (!countsAsOrder(principalByOffer, sale.offer_id, sale.product_id)) continue;
     if (resolveSaleCampaignId(sale, realCampaigns, manualMappings) === campaignId) initiatedSales += 1;
   }
 
   let approvedCount = 0;
   for (const sale of approvedSales) {
+    if (!countsAsOrder(principalByOffer, sale.offer_id, sale.product_id)) continue;
     if (resolveSaleCampaignId(sale, realCampaigns, manualMappings) === campaignId) approvedCount += 1;
   }
 

@@ -14,10 +14,12 @@ import type {
   TimeSeriesPoint,
 } from "./types";
 import { buildFunnelSteps } from "./funnel-utils";
-
-function isoDate(date: Date) {
-  return date.toISOString().slice(0, 10);
-}
+import { countsAsOrder, getPrincipalProductsByOffer } from "./product-roles";
+import {
+  dateStringInTimezone,
+  endOfDayInTimezone,
+  startOfDayInTimezone,
+} from "@/lib/utils/timezone";
 
 // Os builders do supabase-js têm tipos genéricos profundos demais para
 // compor aqui sem estourar o instantiation depth do TS — any é intencional.
@@ -55,8 +57,8 @@ async function fetchDailyMetrics(
     supabase
       .from("daily_metrics")
       .select("*")
-      .gte("date", isoDate(filters.since))
-      .lte("date", isoDate(filters.until)),
+      .gte("date", dateStringInTimezone(filters.since, filters.timezone))
+      .lte("date", dateStringInTimezone(filters.until, filters.timezone)),
     filters.offerId,
   );
   const { data } = await query;
@@ -95,12 +97,99 @@ async function fetchFunnelByOffer(
     supabase
       .from("funnel_by_offer")
       .select("*")
-      .gte("date", isoDate(filters.since))
-      .lte("date", isoDate(filters.until)),
+      .gte("date", dateStringInTimezone(filters.since, filters.timezone))
+      .lte("date", dateStringInTimezone(filters.until, filters.timezone)),
     filters.offerId,
   );
   const { data } = await query;
   return (data as FunnelByOfferRow[] | null) ?? [];
+}
+
+type SaleCountRow = {
+  offer_id: string;
+  product_id: string | null;
+  status?: string;
+  campaign_id?: string | null;
+  adset_id?: string | null;
+  ad_id?: string | null;
+};
+
+// Pagina de 1000 em 1000 (limite padrão do PostgREST) pra contagem não
+// truncar em períodos com muitas linhas de `sales`.
+// eslint-disable-next-line @typescript-eslint/no-explicit-any -- builder do supabase-js
+async function fetchSaleCountRows(buildQuery: () => any): Promise<SaleCountRow[]> {
+  const pageSize = 1000;
+  const rows: SaleCountRow[] = [];
+  for (let from = 0; ; from += pageSize) {
+    const { data } = await buildQuery()
+      .order("id")
+      .range(from, from + pageSize - 1);
+    const batch = (data as SaleCountRow[] | null) ?? [];
+    rows.push(...batch);
+    if (batch.length < pageSize) break;
+  }
+  return rows;
+}
+
+// Contagem de PEDIDOS (só produto principal; bump/upsell é item do
+// mesmo pedido) pros KPIs e funil. As views diárias contam linhas de
+// `sales` (itens), então a contagem vem direto da tabela. Janela
+// expandida pros dias civis completos de since/until no fuso do filtro,
+// pra bater com receita/gasto das views diárias — inclusive no período
+// anterior dos deltas, cujos limites são parciais (mesma duração de
+// "hoje" até agora) mas receita/gasto vêm do dia inteiro.
+async function fetchOrderCounts(
+  supabase: SupabaseClient,
+  filters: ReportFilters,
+): Promise<{ approved: number; refunded: number; initiated: number; pending: number }> {
+  const start = startOfDayInTimezone(filters.since, filters.timezone).toISOString();
+  const end = endOfDayInTimezone(filters.until, filters.timezone).toISOString();
+
+  const [principalByOffer, approvedRows, refundedRows, createdRows] = await Promise.all([
+    getPrincipalProductsByOffer(supabase, filters.offerId),
+    fetchSaleCountRows(() =>
+      applyOfferFilter(
+        supabase
+          .from("sales")
+          .select("offer_id, product_id")
+          .eq("status", "approved")
+          .gte("approved_at", start)
+          .lte("approved_at", end),
+        filters.offerId,
+      ),
+    ),
+    fetchSaleCountRows(() =>
+      applyOfferFilter(
+        supabase
+          .from("sales")
+          .select("offer_id, product_id")
+          .in("status", ["refunded", "chargeback"])
+          .gte("refunded_at", start)
+          .lte("refunded_at", end),
+        filters.offerId,
+      ),
+    ),
+    fetchSaleCountRows(() =>
+      applyOfferFilter(
+        supabase
+          .from("sales")
+          .select("offer_id, product_id, status")
+          .gte("created_at", start)
+          .lte("created_at", end),
+        filters.offerId,
+      ),
+    ),
+  ]);
+
+  const countOrders = (rows: SaleCountRow[]) =>
+    rows.filter((row) => countsAsOrder(principalByOffer, row.offer_id, row.product_id)).length;
+
+  return {
+    approved: countOrders(approvedRows),
+    refunded: countOrders(refundedRows),
+    initiated: countOrders(createdRows),
+    pending: countOrders(createdRows.filter((row) => row.status === "pending")),
+  };
 }
 
 // ── KPIs ──────────────────────────────────────────────────────────────
@@ -110,9 +199,10 @@ export async function getKpis(
   filters: ReportFilters,
   offers: Offer[],
 ): Promise<KpiSummary> {
-  const [dailyRows, funnelRows] = await Promise.all([
+  const [dailyRows, funnelRows, orderCounts] = await Promise.all([
     fetchDailyMetrics(supabase, filters),
     fetchFunnelByOffer(supabase, filters),
+    fetchOrderCounts(supabase, filters),
   ]);
 
   const taxRateByOffer = new Map(offers.map((o) => [o.id, o.tax_rate]));
@@ -120,25 +210,26 @@ export async function getKpis(
   let grossRevenue = 0;
   let netCommission = 0;
   let refundedNetCommission = 0;
-  let refundedCount = 0;
-  let salesCount = 0;
   let adSpend = 0;
   let taxTotal = 0;
   let pendingValue = 0;
-  let pendingCount = 0;
 
+  // Receita/gasto/valores somam todos os itens (principal + bumps) das
+  // views diárias; as CONTAGENS são pedidos (só produto principal) —
+  // ticket médio e CPA saem por pedido, não por item.
   for (const row of dailyRows) {
     grossRevenue += row.gross_revenue;
     netCommission += row.net_commission;
     refundedNetCommission += row.refunded_net_commission;
-    refundedCount += row.refunded_count;
-    salesCount += row.sales_count;
     adSpend += row.ad_spend;
     pendingValue += row.pending_value;
-    pendingCount += row.pending_count;
     const taxRate = taxRateByOffer.get(row.offer_id) ?? 0;
     taxTotal += (row.net_commission * taxRate) / 100;
   }
+
+  const salesCount = orderCounts.approved;
+  const refundedCount = orderCounts.refunded;
+  const pendingCount = orderCounts.pending;
 
   const initiatedCheckouts = funnelRows.reduce((sum, row) => sum + row.initiate_checkout, 0);
 
@@ -180,9 +271,10 @@ export async function getFunnel(
   supabase: SupabaseClient,
   filters: ReportFilters,
 ): Promise<FunnelStep[]> {
-  const [dailyRows, funnelRows] = await Promise.all([
+  const [dailyRows, funnelRows, orderCounts] = await Promise.all([
     fetchDailyMetrics(supabase, filters),
     fetchFunnelByOffer(supabase, filters),
+    fetchOrderCounts(supabase, filters),
   ]);
 
   const clicks = dailyRows.reduce((sum, row) => sum + row.clicks, 0);
@@ -195,8 +287,10 @@ export async function getFunnel(
   // JS, embed, etc. em vez de <a href>). Cai pro rastreamento próprio só
   // se a Meta não retornou nada (oferta sem Pixel/CAPI configurado).
   const initiateCheckout = metaCheckouts > 0 ? metaCheckouts : trackedCheckouts;
-  const initiatedSales = dailyRows.reduce((sum, row) => sum + row.initiated_count, 0);
-  const approvedSales = dailyRows.reduce((sum, row) => sum + row.sales_count, 0);
+  // Pedidos (só produto principal), não itens — bump não é uma venda
+  // iniciada/aprovada nova no funil.
+  const initiatedSales = orderCounts.initiated;
+  const approvedSales = orderCounts.approved;
 
   return buildFunnelSteps([
     { label: "Cliques", count: clicks },
@@ -263,21 +357,27 @@ async function getHourlyRevenue(
   const query = applyOfferFilter(
     supabase
       .from("sales")
-      .select("gross_value, net_value, approved_at, offer_id")
+      .select("gross_value, net_value, approved_at, offer_id, product_id")
       .eq("status", "approved")
       .gte("approved_at", filters.since.toISOString())
       .lte("approved_at", filters.until.toISOString()),
     filters.offerId,
   );
-  const { data } = await query;
+  const [principalByOffer, { data }] = await Promise.all([
+    getPrincipalProductsByOffer(supabase, filters.offerId),
+    query,
+  ]);
 
   const buckets = Array.from({ length: 24 }, (_, hour) => ({ hour, revenue: 0, count: 0 }));
-  for (const row of (data as { gross_value: number; net_value: number | null; approved_at: string }[] | null) ?? []) {
+  for (const row of (data as { gross_value: number; net_value: number | null; approved_at: string; offer_id: string; product_id: string | null }[] | null) ?? []) {
     const hour = hourInTimezone(row.approved_at, timezone);
     // Comissão líquida (sem taxa da Hotmart), com fallback pro bruto quando
-    // ainda não capturada — mesma convenção do daily_metrics.
+    // ainda não capturada — mesma convenção do daily_metrics. Receita
+    // soma todos os itens; a contagem é de pedidos (só principal).
     buckets[hour]!.revenue += Number(row.net_value ?? row.gross_value ?? 0);
-    buckets[hour]!.count += 1;
+    if (countsAsOrder(principalByOffer, row.offer_id, row.product_id)) {
+      buckets[hour]!.count += 1;
+    }
   }
   return buckets;
 }
@@ -381,11 +481,32 @@ export async function getCampaignTable(
     supabase
       .from("campaign_performance")
       .select("*")
-      .gte("date", isoDate(filters.since))
-      .lte("date", isoDate(filters.until)),
+      .gte("date", dateStringInTimezone(filters.since, filters.timezone))
+      .lte("date", dateStringInTimezone(filters.until, filters.timezone)),
     filters.offerId,
   );
-  const { data } = await query;
+  // A view campaign_performance conta itens em sales_count (principal +
+  // bumps); a contagem de pedidos vem de `sales` direto, só produto
+  // principal, na mesma janela de dias civis da view. Receita da view
+  // continua somando todos os itens.
+  const start = startOfDayInTimezone(filters.since, filters.timezone).toISOString();
+  const end = endOfDayInTimezone(filters.until, filters.timezone).toISOString();
+  const [principalByOffer, orderRows, { data }] = await Promise.all([
+    getPrincipalProductsByOffer(supabase, filters.offerId),
+    fetchSaleCountRows(() =>
+      applyOfferFilter(
+        supabase
+          .from("sales")
+          .select("offer_id, product_id, campaign_id, adset_id, ad_id")
+          .eq("status", "approved")
+          .not("ad_id", "is", null)
+          .gte("approved_at", start)
+          .lte("approved_at", end),
+        filters.offerId,
+      ),
+    ),
+    query,
+  ]);
   const rows = (data as CampaignPerformanceRow[] | null) ?? [];
 
   type Acc = {
@@ -420,7 +541,6 @@ export async function getCampaignTable(
     const campaign = campaigns.get(row.campaign_id)!;
     campaign.spend += Number(row.spend);
     campaign.revenue += Number(row.revenue);
-    campaign.salesCount += Number(row.sales_count);
     campaign.clicks += Number(row.clicks);
     campaign.impressions += Number(row.impressions);
     campaign.reach += Number(row.reach);
@@ -443,7 +563,6 @@ export async function getCampaignTable(
     const adset = campaign.adsets.get(adsetId)!;
     adset.spend += Number(row.spend);
     adset.revenue += Number(row.revenue);
-    adset.salesCount += Number(row.sales_count);
     adset.clicks += Number(row.clicks);
     adset.impressions += Number(row.impressions);
     adset.reach += Number(row.reach);
@@ -465,11 +584,24 @@ export async function getCampaignTable(
     const ad = adset.ads.get(adId)!;
     ad.spend += Number(row.spend);
     ad.revenue += Number(row.revenue);
-    ad.salesCount += Number(row.sales_count);
     ad.clicks += Number(row.clicks);
     ad.impressions += Number(row.impressions);
     ad.reach += Number(row.reach);
     if (row.ad_name) ad.name = row.ad_name;
+  }
+
+  // Contagem de pedidos por campanha/conjunto/anúncio (só principal).
+  for (const row of orderRows) {
+    if (!row.campaign_id) continue;
+    if (!countsAsOrder(principalByOffer, row.offer_id, row.product_id)) continue;
+    const campaign = campaigns.get(row.campaign_id);
+    if (!campaign) continue;
+    campaign.salesCount += 1;
+    const adset = campaign.adsets.get(row.adset_id || "sem-conjunto");
+    if (!adset) continue;
+    adset.salesCount += 1;
+    const ad = adset.ads.get(row.ad_id || "sem-anuncio");
+    if (ad) ad.salesCount += 1;
   }
 
   function toAdRow(id: string, acc: Acc): CampaignAdRow {

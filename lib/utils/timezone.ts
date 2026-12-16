@@ -31,6 +31,18 @@ function wallClockAsUtc(date: Date, timeZone: string): Date {
   );
 }
 
+// Data civil (YYYY-MM-DD) do instante no fuso informado — pra filtrar
+// colunas `date` das views de relatório, que agrupam pelo dia local da
+// oferta. Usar `date.toISOString().slice(0, 10)` aqui era o bug: o fim
+// de "ontem" em Brasília (23:59-03) já é o dia seguinte em UTC, então o
+// filtro incluía o dia atual inteiro nos totais de ontem.
+export function dateStringInTimezone(date: Date, timeZone: string = DEFAULT_TIMEZONE): string {
+  const wall = wallClockAsUtc(date, timeZone);
+  const month = String(wall.getUTCMonth() + 1).padStart(2, "0");
+  const day = String(wall.getUTCDate()).padStart(2, "0");
+  return `${wall.getUTCFullYear()}-${month}-${day}`;
+}
+
 export function startOfDayInTimezone(date: Date, timeZone: string = DEFAULT_TIMEZONE): Date {
   const wall = wallClockAsUtc(date, timeZone);
   const offsetMs = wall.getTime() - date.getTime();

@@ -6,14 +6,11 @@ import type { ReportFilters } from "./types";
 import { resolveMetaAdsToken } from "@/lib/meta/sync-ad-spend";
 import { fetchAdThumbnails } from "@/lib/meta/creative";
 import type { Offer } from "@/lib/types/offer";
+import { dateStringInTimezone } from "@/lib/utils/timezone";
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any -- builder do supabase-js
 function applyOfferFilter(query: any, offerId: string | null): any {
   return offerId ? query.eq("offer_id", offerId) : query;
-}
-
-function isoDate(date: Date) {
-  return date.toISOString().slice(0, 10);
 }
 
 export type CreativeMaturity = "saturado" | "escalavel" | "neutro";
@@ -51,8 +48,8 @@ async function fetchAdLevelRows(supabase: SupabaseClient, filters: ReportFilters
     supabase
       .from("ad_spend")
       .select("ad_id, ad_name, campaign_name, spend, clicks, impressions, reach")
-      .gte("date", isoDate(filters.since))
-      .lte("date", isoDate(filters.until)),
+      .gte("date", dateStringInTimezone(filters.since, filters.timezone))
+      .lte("date", dateStringInTimezone(filters.until, filters.timezone)),
     filters.offerId,
   );
   const { data } = await query;
@@ -136,8 +133,8 @@ export async function getCreativeInsights(
     supabase
       .from("campaign_performance")
       .select("ad_id, revenue")
-      .gte("date", isoDate(filters.since))
-      .lte("date", isoDate(filters.until)),
+      .gte("date", dateStringInTimezone(filters.since, filters.timezone))
+      .lte("date", dateStringInTimezone(filters.until, filters.timezone)),
     filters.offerId,
   );
 

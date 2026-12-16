@@ -82,6 +82,7 @@ export function parseReportFilters(searchParams: RawSearchParams, offers: Offer[
     since,
     until,
     granularity: pickGranularity(since, until),
+    timezone,
   };
 }
 
