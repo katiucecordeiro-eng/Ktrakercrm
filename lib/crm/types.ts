@@ -64,6 +64,7 @@ export type VisitorEventRow = {
 export type VisitorSaleRow = {
   id: string;
   hotmart_transaction_id: string;
+  product_id: string | null;
   product_name: string | null;
   status: string;
   gross_value: number | null;

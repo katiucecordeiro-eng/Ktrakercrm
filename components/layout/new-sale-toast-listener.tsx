@@ -5,6 +5,7 @@ import { useEffect } from "react";
 import { createClient } from "@/lib/supabase/client";
 import { useToast } from "@/components/ui/toast";
 import { formatCurrency } from "@/lib/format";
+import { resolveHotmartProductName } from "@/lib/hotmart/product-names";
 
 type SaleRow = {
   id: string;
@@ -12,6 +13,7 @@ type SaleRow = {
   status: string;
   gross_value: number | null;
   currency: string;
+  product_id: string | null;
   product_name: string | null;
 };
 
@@ -24,7 +26,7 @@ export function NewSaleToastListener({ offerNames }: { offerNames: Record<string
     function notifyApprovedSale(sale: SaleRow) {
       toast({
         title: "Nova venda aprovada! 🎉",
-        description: `${offerNames[sale.offer_id] ?? "Oferta"} — ${sale.product_name ?? "produto"} — ${formatCurrency(sale.gross_value ?? 0, sale.currency)}`,
+        description: `${offerNames[sale.offer_id] ?? "Oferta"} — ${resolveHotmartProductName(sale.product_id, sale.product_name) ?? "produto"} — ${formatCurrency(sale.gross_value ?? 0, sale.currency)}`,
         variant: "success",
       });
     }

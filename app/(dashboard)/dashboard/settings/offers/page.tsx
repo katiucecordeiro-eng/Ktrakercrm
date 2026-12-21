@@ -20,6 +20,10 @@ import {
 import { createClient } from "@/lib/supabase/server";
 import { isSupabaseConfigured } from "@/lib/supabase/config";
 import { maskSecret } from "@/lib/crypto/secrets";
+import {
+  CANONICAL_HOTMART_PRODUCT_NAMES,
+  resolveHotmartProductName,
+} from "@/lib/hotmart/product-names";
 import type { Offer } from "@/lib/types/offer";
 import { OfferFormDialog } from "./offer-form-dialog";
 import { InstallSnippetDialog } from "./install-snippet-dialog";
@@ -120,9 +124,14 @@ async function getKnownProductNames(): Promise<Map<string, string>> {
       .select("product_id, product_name")
       .not("product_name", "is", null);
     for (const row of (data as { product_id: string; product_name: string | null }[] | null) ?? []) {
-      if (row.product_name && !byProductId.has(row.product_id)) {
-        byProductId.set(row.product_id, row.product_name);
+      const resolvedName = resolveHotmartProductName(row.product_id, row.product_name);
+      if (resolvedName && !byProductId.has(row.product_id)) {
+        byProductId.set(row.product_id, resolvedName);
       }
+    }
+    // Bumps conhecidos aparecem com o nome real mesmo sem venda no banco.
+    for (const [productId, name] of Object.entries(CANONICAL_HOTMART_PRODUCT_NAMES)) {
+      byProductId.set(productId, name);
     }
     return byProductId;
   } catch {

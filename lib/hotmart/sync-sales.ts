@@ -17,6 +17,7 @@ import {
 } from "@/lib/hotmart/extract";
 import { fetchAllHotmartSalesForProduct, getHotmartAccessToken } from "@/lib/hotmart/api-client";
 import { convertToBRL, needsConversion } from "@/lib/utils/currency-convert";
+import { resolveHotmartProductName } from "@/lib/hotmart/product-names";
 import type { Offer } from "@/lib/types/offer";
 
 type Json = Record<string, unknown>;
@@ -116,7 +117,7 @@ export async function syncOfferSalesHistory(
         visitor_id: visitor?.id ?? null,
         hotmart_transaction_id: transactionId,
         product_id: productId,
-        product_name: (product?.name as string | undefined) ?? null,
+        product_name: resolveHotmartProductName(productId, product?.name as string | undefined),
         status,
         payment_method: payment.method,
         installments: payment.installments,

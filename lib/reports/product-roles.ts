@@ -1,6 +1,7 @@
 import type { SupabaseClient } from "@supabase/supabase-js";
 
 import type { ReportFilters } from "./types";
+import { resolveHotmartProductName } from "@/lib/hotmart/product-names";
 
 export type ProductRole = "principal" | "order_bump" | "upsell" | "downsell";
 
@@ -114,10 +115,11 @@ export async function getOrderBumpUpsellMetrics(
 
   const acc = new Map<string, { name: string | null; count: number; revenue: number }>();
   for (const row of rows) {
-    const existing = acc.get(row.product_id) ?? { name: row.product_name, count: 0, revenue: 0 };
+    const resolvedName = resolveHotmartProductName(row.product_id, row.product_name);
+    const existing = acc.get(row.product_id) ?? { name: resolvedName, count: 0, revenue: 0 };
     existing.count += 1;
     existing.revenue += Number(row.gross_value ?? 0);
-    if (!existing.name && row.product_name) existing.name = row.product_name;
+    if (resolvedName) existing.name = resolvedName;
     acc.set(row.product_id, existing);
   }
 
@@ -131,7 +133,7 @@ export async function getOrderBumpUpsellMetrics(
       const entry = acc.get(r.productId);
       return {
         productId: r.productId,
-        productName: entry?.name ?? null,
+        productName: entry?.name ?? resolveHotmartProductName(r.productId, null),
         role: r.role,
         count: entry?.count ?? 0,
         revenue: entry?.revenue ?? 0,

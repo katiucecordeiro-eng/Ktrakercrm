@@ -15,6 +15,7 @@ import type {
 } from "./types";
 import { buildFunnelSteps } from "./funnel-utils";
 import { countsAsOrder, getPrincipalProductsByOffer } from "./product-roles";
+import { resolveHotmartProductName } from "@/lib/hotmart/product-names";
 import {
   dateStringInTimezone,
   endOfDayInTimezone,
@@ -701,10 +702,11 @@ export async function getSalesByProduct(
   const byProduct = new Map<string, { productName: string; count: number; value: number }>();
   for (const row of (data as { product_id: string | null; product_name: string | null; gross_value: number | null }[] | null) ?? []) {
     const key = row.product_id || "sem-produto";
-    const existing = byProduct.get(key) ?? { productName: row.product_name || key, count: 0, value: 0 };
+    const resolvedName = resolveHotmartProductName(row.product_id, row.product_name);
+    const existing = byProduct.get(key) ?? { productName: resolvedName || key, count: 0, value: 0 };
     existing.count += 1;
     existing.value += Number(row.gross_value ?? 0);
-    if (row.product_name) existing.productName = row.product_name;
+    if (resolvedName) existing.productName = resolvedName;
     byProduct.set(key, existing);
   }
 

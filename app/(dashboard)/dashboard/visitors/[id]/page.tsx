@@ -7,6 +7,7 @@ import { createClient } from "@/lib/supabase/server";
 import { isSupabaseConfigured } from "@/lib/supabase/config";
 import { getVisitorProfile } from "@/lib/crm/queries";
 import { formatCurrency, formatDateTime } from "@/lib/format";
+import { resolveHotmartProductName } from "@/lib/hotmart/product-names";
 
 import { EventTimeline } from "./_components/event-timeline";
 import { JourneyTimeline } from "./_components/journey-timeline";
@@ -113,7 +114,8 @@ export default async function VisitorProfilePage({
                   >
                     <div className="min-w-0">
                       <p className="truncate font-medium text-foreground">
-                        {sale.product_name ?? sale.hotmart_transaction_id}
+                        {resolveHotmartProductName(sale.product_id, sale.product_name) ??
+                          sale.hotmart_transaction_id}
                       </p>
                       <p className="text-xs text-muted-foreground">
                         {sale.payment_method ?? "—"} · {formatDateTime(sale.approved_at ?? sale.created_at)}
