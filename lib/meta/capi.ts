@@ -45,6 +45,16 @@ export async function sendMetaEvent(
 ): Promise<(SendResult | { status: "skipped"; response: unknown }) & { request: unknown }> {
   const { offer } = params;
 
+  // Scroll/PageDuration são internos do Ktrater e nunca vão pra Meta,
+  // mesmo se algum caminho novo tentar enviar.
+  if (/^(Scroll\d+|PageDuration)$/.test(params.eventName)) {
+    return {
+      status: "skipped",
+      response: { reason: "Evento interno (scroll/duração) — não enviado pra Meta" },
+      request: null,
+    };
+  }
+
   if (!offer.meta_pixel_id) {
     return { status: "skipped", response: { reason: "Oferta sem Pixel ID configurado" }, request: null };
   }

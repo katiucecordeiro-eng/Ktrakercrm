@@ -104,8 +104,10 @@ export async function POST(request: Request) {
       });
     } else {
       const updates: Record<string, unknown> = { last_seen_at: new Date().toISOString() };
-      if (!existingVisitor.fbp && input.fbp) updates.fbp = input.fbp;
-      if (!existingVisitor.fbc && input.fbc) updates.fbc = input.fbc;
+      // fbp/fbc atuais do navegador vencem os gravados (clique novo gera
+      // fbc novo); sem valor no payload, o gravado é preservado abaixo.
+      if (input.fbp && input.fbp !== existingVisitor.fbp) updates.fbp = input.fbp;
+      if (input.fbc && input.fbc !== existingVisitor.fbc) updates.fbc = input.fbc;
       if (!existingVisitor.ga_client_id && input.ga_client_id) {
         updates.ga_client_id = input.ga_client_id;
       }
@@ -134,25 +136,38 @@ export async function POST(request: Request) {
 
     // Responde rápido ao navegador; Meta CAPI + GA4 são enviados depois,
     // sem atrasar o beacon do track.js.
+    // Scroll/PageDuration são eventos internos do Ktrater: ficam gravados
+    // na tabela events (e no GA4), mas NÃO são enviados pra Meta — não são
+    // eventos padrão e só poluem o Gerenciador de Eventos.
+    const isInternalOnlyEvent = /^(Scroll\d+|PageDuration)$/.test(input.event_name);
+
     after(async () => {
       const eventTime = Math.floor(Date.now() / 1000);
 
       const [metaResult, ga4Result] = await Promise.all([
-        sendMetaEvent({
-          offer: offer as Offer,
-          eventName: input.event_name,
-          eventId: input.event_id,
-          eventTime,
-          eventSourceUrl: input.page_url,
-          clientIpAddress: ip,
-          clientUserAgent: userAgent,
-          fbp: input.fbp,
-          fbc: input.fbc,
-          externalId: input.visitor_id,
-          email,
-          phone,
-          customData,
-        }),
+        isInternalOnlyEvent
+          ? Promise.resolve({
+              status: "skipped" as const,
+              response: { reason: "Evento interno (scroll/duração) — não enviado pra Meta" },
+              request: null,
+            })
+          : sendMetaEvent({
+              offer: offer as Offer,
+              eventName: input.event_name,
+              eventId: input.event_id,
+              eventTime,
+              eventSourceUrl: input.page_url,
+              clientIpAddress: ip,
+              clientUserAgent: userAgent,
+              // Preserva fbc/fbp: se o payload vier sem, usa os gravados
+              // do visitante em vez de enviar o evento sem eles.
+              fbp: input.fbp || existingVisitor?.fbp || null,
+              fbc: input.fbc || existingVisitor?.fbc || null,
+              externalId: input.visitor_id,
+              email,
+              phone,
+              customData,
+            }),
         sendGa4Event({
           offer: offer as Offer,
           eventName: input.event_name,

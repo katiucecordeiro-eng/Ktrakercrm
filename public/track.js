@@ -119,7 +119,9 @@
 
   var fbclid = getParam("fbclid");
   var fbc = getCookie("_fbc");
-  if (!fbc && fbclid) {
+  // fbclid novo na URL (clique novo no anúncio) vence o _fbc antigo:
+  // preserva o cookie quando é do mesmo clique, atualiza quando mudou.
+  if (fbclid && (!fbc || fbc.split(".").slice(3).join(".") !== fbclid)) {
     fbc = "fb.1." + Date.now() + "." + fbclid;
     setCookie("_fbc", fbc, 90);
   }
@@ -166,7 +168,35 @@
     return null;
   }
 
+  // custom_data compartilhado pela página (window.__ktrkCustomData =
+  // { InitiateCheckout: { value, currency, content_ids, ... } }): entra
+  // no evento servidor pra ele carregar os mesmos parâmetros do fbq.
+  function sharedCustomData(eventName) {
+    try {
+      var all = window.__ktrkCustomData;
+      if (all && all[eventName] && typeof all[eventName] === "object") {
+        var data = all[eventName];
+        delete all[eventName];
+        return data;
+      }
+    } catch (e) {
+      /* segue sem custom_data compartilhado */
+    }
+    return {};
+  }
+
+  // Relê _fbp/_fbc a cada envio: o pixel do navegador pode ter criado ou
+  // atualizado os cookies depois que este script carregou, e o evento
+  // servidor precisa levar os valores atuais (preserva fbc/fbp).
+  function refreshFbCookies() {
+    var cookieFbp = getCookie("_fbp");
+    if (cookieFbp) fbp = cookieFbp;
+    var cookieFbc = getCookie("_fbc");
+    if (cookieFbc) fbc = cookieFbc;
+  }
+
   function send(eventName, customData) {
+    refreshFbCookies();
     var eventId = sharedEventId(eventName) || uuid();
     window.trk.lastEventId = eventId;
 
@@ -189,7 +219,7 @@
       fbp: fbp,
       fbc: fbc,
       ga_client_id: gaClientId,
-      custom_data: customData || {},
+      custom_data: Object.assign({}, sharedCustomData(eventName), customData || {}),
     };
 
     var body = JSON.stringify(payload);
@@ -508,7 +538,9 @@
     });
   }
 
-  // ── PageView automático + duração no unload ─────────────────────────
+  // ── PageView automático + scroll/duração (internos) ─────────────────
+  // Scroll50/Scroll90/PageDuration continuam sendo registrados no
+  // Ktrater (uso interno), mas o servidor NÃO os repassa pra Meta.
   var pageLoadedAt = Date.now();
   send("PageView");
 

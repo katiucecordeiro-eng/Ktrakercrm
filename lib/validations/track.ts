@@ -26,6 +26,10 @@ export const trackEventSchema = z.object({
       email: z.string().email().optional(),
       phone: z.string().optional(),
       content_name: z.string().optional(),
+      content_ids: z.array(z.string()).optional(),
+      content_type: z.string().optional(),
+      content_category: z.string().optional(),
+      num_items: z.number().optional(),
       link_url: z.string().optional(),
       duration_seconds: z.number().optional(),
     })
