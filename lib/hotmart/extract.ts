@@ -48,6 +48,51 @@ export function extractTransactionId(data: Json): string | null {
   return firstString(data, ["purchase.transaction", "purchase.order_id", "transaction"]);
 }
 
+/**
+ * Vínculo order bump → compra principal (webhook 2.0:
+ * `purchase.order_bump.is_order_bump` +
+ * `purchase.order_bump.parent_purchase_transaction`; formatos antigos
+ * trazem `purchase.order_bump` booleano + `purchase.parent_purchase_transaction`).
+ * É esse vínculo que permite mandar UM Purchase por pedido (principal
+ * + bumps somados) em vez de um Purchase por item. Upsell/downsell de
+ * funil NÃO é order bump: vem com is_order_bump falso e é um pedido
+ * separado, com Purchase próprio.
+ */
+export function extractOrderBump(data: Json): {
+  isOrderBump: boolean;
+  parentTransactionId: string | null;
+} {
+  const orderBump = get(data, "purchase.order_bump");
+  const parentTransactionId = firstString(data, [
+    "purchase.order_bump.parent_purchase_transaction",
+    "purchase.parent_purchase_transaction",
+    "order_bump.parent_purchase_transaction",
+  ]);
+  const isOrderBump =
+    (typeof orderBump === "object" &&
+      orderBump !== null &&
+      (orderBump as Json).is_order_bump === true) ||
+    orderBump === true ||
+    get(data, "purchase.is_order_bump") === true;
+  return { isOrderBump, parentTransactionId };
+}
+
+/**
+ * ID do pedido ao qual a transação pertence: bump aponta pra transação
+ * principal; principal/upsell/standalone é o próprio pedido. Quando o
+ * bump vem sem parent (ou parent == própria transação, convenção da
+ * Hotmart pra "ela mesma é a principal"), o pedido é ela mesma.
+ */
+export function extractOrderId(data: Json): string | null {
+  const transactionId = extractTransactionId(data);
+  if (!transactionId) return null;
+  const { isOrderBump, parentTransactionId } = extractOrderBump(data);
+  if (isOrderBump && parentTransactionId && parentTransactionId !== transactionId) {
+    return parentTransactionId;
+  }
+  return transactionId;
+}
+
 export function extractProductId(data: Json): string | null {
   const id = get(data, "product.id");
   if (typeof id === "number") return String(id);
@@ -61,10 +106,30 @@ export function extractProductId(data: Json): string | null {
 // separados (varia por método de pagamento/checkout); ficam `null` quando
 // ausentes, e sendMetaEvent só inclui o campo se vier preenchido.
 export function extractBuyer(data: Json) {
+  // A Hotmart pode mandar o telefone BR sem DDD, com o DDD separado em
+  // checkout_phone_code — sem juntar os dois, o `ph` da Meta sai de um
+  // número incompleto e nunca casa. Só junta quando o telefone tem
+  // tamanho de número local (8/9 dígitos) e o código tem cara de DDD.
+  const rawPhone = firstString(data, ["buyer.checkout_phone", "buyer.phone"]);
+  const phoneCode = firstString(data, [
+    "buyer.checkout_phone_code",
+    "buyer.phone_code",
+  ]);
+  let phone = rawPhone;
+  if (rawPhone && phoneCode) {
+    const phoneDigits = rawPhone.replace(/[^\d]/g, "");
+    const codeDigits = phoneCode.replace(/[^\d]/g, "");
+    if (
+      (phoneDigits.length === 8 || phoneDigits.length === 9) &&
+      codeDigits.length === 2
+    ) {
+      phone = `${codeDigits}${phoneDigits}`;
+    }
+  }
   return {
     email: firstString(data, ["buyer.email"]),
     name: firstString(data, ["buyer.name"]),
-    phone: firstString(data, ["buyer.checkout_phone", "buyer.phone"]),
+    phone,
     firstName: firstString(data, ["buyer.first_name"]),
     lastName: firstString(data, ["buyer.last_name"]),
     city: firstString(data, ["buyer.address.city"]),

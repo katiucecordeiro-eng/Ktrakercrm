@@ -3,12 +3,16 @@ import { NextResponse, after } from "next/server";
 import { createAdminClient } from "@/lib/supabase/admin";
 import { trackEventSchema } from "@/lib/validations/track";
 import { isRateLimited } from "@/lib/rate-limit";
-import { sendMetaEvent } from "@/lib/meta/capi";
+import { sendMetaEvent, isMetaInternalOnlyEvent } from "@/lib/meta/capi";
+import { buildFbc } from "@/lib/meta/capi-payload";
 import { sendGa4Event } from "@/lib/ga4/measurement-protocol";
 import { resolveCorsOrigin, corsHeaders } from "@/lib/cors";
 import type { Offer } from "@/lib/types/offer";
 
 export const runtime = "nodejs";
+
+const UUID_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 function getClientIp(request: Request): string | null {
   const forwarded = request.headers.get("x-forwarded-for");
@@ -74,11 +78,24 @@ export async function POST(request: Request) {
     const geoRegion = request.headers.get("x-vercel-ip-country-region");
     const geoCountry = request.headers.get("x-vercel-ip-country");
 
+    const eventTime = Math.floor(Date.now() / 1000);
+    // fbc/fbp efetivos: o que veio no evento, senão o já guardado do
+    // visitante; sem _fbc mas com fbclid, monta no formato da Meta.
+    // É isso que o Purchase depois reaproveita do visitante, então
+    // gravar certo aqui melhora o match dos dois eventos.
+    const incomingFbc = buildFbc(input.fbc, input.fbclid, eventTime);
+
     const { data: existingVisitor } = await supabase
       .from("visitors")
-      .select("id, fbp, fbc, ga_client_id")
+      .select("id, fbp, fbc, fbclid, ga_client_id")
       .eq("id", input.visitor_id)
       .maybeSingle();
+
+    const effectiveFbp = input.fbp || existingVisitor?.fbp || null;
+    const effectiveFbc =
+      incomingFbc ||
+      existingVisitor?.fbc ||
+      buildFbc(null, existingVisitor?.fbclid, eventTime);
 
     if (!existingVisitor) {
       await supabase.from("visitors").insert({
@@ -90,8 +107,8 @@ export async function POST(request: Request) {
         utm_content: input.utm_content,
         utm_term: input.utm_term,
         fbclid: input.fbclid,
-        fbp: input.fbp,
-        fbc: input.fbc,
+        fbp: effectiveFbp,
+        fbc: effectiveFbc,
         ga_client_id: input.ga_client_id,
         referrer: input.referrer,
         landing_page: input.landing_page,
@@ -104,14 +121,36 @@ export async function POST(request: Request) {
       });
     } else {
       const updates: Record<string, unknown> = { last_seen_at: new Date().toISOString() };
-      // fbp/fbc atuais do navegador vencem os gravados (clique novo gera
-      // fbc novo); sem valor no payload, o gravado é preservado abaixo.
-      if (input.fbp && input.fbp !== existingVisitor.fbp) updates.fbp = input.fbp;
-      if (input.fbc && input.fbc !== existingVisitor.fbc) updates.fbc = input.fbc;
+      // Atualiza quando muda (novo clique em anúncio gera novo _fbc;
+      // guardar só o primeiro envelhecia a atribuição do Purchase).
+      if (effectiveFbp && effectiveFbp !== existingVisitor.fbp) updates.fbp = effectiveFbp;
+      if (effectiveFbc && effectiveFbc !== existingVisitor.fbc) updates.fbc = effectiveFbc;
+      if (input.fbclid && input.fbclid !== existingVisitor.fbclid) {
+        updates.fbclid = input.fbclid;
+      }
       if (!existingVisitor.ga_client_id && input.ga_client_id) {
         updates.ga_client_id = input.ga_client_id;
       }
       await supabase.from("visitors").update(updates).eq("id", input.visitor_id);
+    }
+
+    // Reentrega do mesmo evento (retry de beacon/fetch) com o mesmo
+    // event_id não grava nem reenvia: o event_id é a chave de dedup
+    // com o pixel, e duplicar a linha inflava o funil interno. Só
+    // consulta com UUID até a migration 0021 (events.event_id text)
+    // ser aplicada — com id não-UUID a consulta daria erro de tipo e
+    // a dedup fica só na Meta, que é onde ela importa pra conversão.
+    if (UUID_RE.test(input.event_id)) {
+      const { data: duplicate } = await supabase
+        .from("events")
+        .select("id")
+        .eq("offer_id", offer.id)
+        .eq("event_name", input.event_name)
+        .eq("event_id", input.event_id)
+        .maybeSingle();
+      if (duplicate) {
+        return NextResponse.json({ ok: true, deduplicated: true }, { headers });
+      }
     }
 
     const { data: insertedEvent } = await supabase
@@ -133,36 +172,35 @@ export async function POST(request: Request) {
 
     const eventRowId = insertedEvent?.id as string | undefined;
     const { email, phone, ...customData } = input.custom_data ?? {};
+    // Scroll50/Scroll90/PageDuration: métrica interna (banco + GA4),
+    // nunca Meta. sendMetaEvent também barra, mas aqui nem chama.
+    const metaInternalOnly = isMetaInternalOnlyEvent(input.event_name);
 
     // Responde rápido ao navegador; Meta CAPI + GA4 são enviados depois,
     // sem atrasar o beacon do track.js.
-    // Scroll/PageDuration são eventos internos do Ktrater: ficam gravados
-    // na tabela events (e no GA4), mas NÃO são enviados pra Meta — não são
-    // eventos padrão e só poluem o Gerenciador de Eventos.
-    const isInternalOnlyEvent = /^(Scroll\d+|PageDuration)$/.test(input.event_name);
-
     after(async () => {
-      const eventTime = Math.floor(Date.now() / 1000);
-
       const [metaResult, ga4Result] = await Promise.all([
-        isInternalOnlyEvent
+        metaInternalOnly
           ? Promise.resolve({
               status: "skipped" as const,
-              response: { reason: "Evento interno (scroll/duração) — não enviado pra Meta" },
+              response: {
+                reason: `Evento interno ${input.event_name} não é enviado à Meta`,
+              },
               request: null,
             })
           : sendMetaEvent({
               offer: offer as Offer,
               eventName: input.event_name,
+              // Mesmo event_id que o pixel usou no navegador (ViewContent
+              // etc.) — repassado verbatim pra Meta deduplicar.
               eventId: input.event_id,
               eventTime,
               eventSourceUrl: input.page_url,
               clientIpAddress: ip,
               clientUserAgent: userAgent,
-              // Preserva fbc/fbp: se o payload vier sem, usa os gravados
-              // do visitante em vez de enviar o evento sem eles.
-              fbp: input.fbp || existingVisitor?.fbp || null,
-              fbc: input.fbc || existingVisitor?.fbc || null,
+              fbp: effectiveFbp,
+              fbc: effectiveFbc,
+              fbclid: input.fbclid,
               externalId: input.visitor_id,
               email,
               phone,
