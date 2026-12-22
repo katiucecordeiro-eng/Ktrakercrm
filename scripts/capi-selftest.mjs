@@ -119,7 +119,7 @@ check("track aceita event_id compartilhado não-UUID", parsed.success);
 check("content_ids numérico vira string", parsed.success && parsed.data.custom_data.content_ids[0] === "5429078");
 
 // ── Eventos internos nunca vão pra Meta ──────────────────────────────
-for (const name of ["Scroll50", "Scroll90", "PageDuration"]) {
+for (const name of ["Scroll50", "Scroll75", "Scroll90", "PageDuration"]) {
   check(`${name} é interno`, isMetaInternalOnlyEvent(name));
   check(
     `${name} não gera payload Meta`,

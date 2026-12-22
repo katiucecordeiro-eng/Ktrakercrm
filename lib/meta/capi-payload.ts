@@ -13,7 +13,8 @@ export const META_INTERNAL_ONLY_EVENTS = new Set([
 ]);
 
 export function isMetaInternalOnlyEvent(eventName: string): boolean {
-  return META_INTERNAL_ONLY_EVENTS.has(eventName);
+  // Qualquer marca de scroll (Scroll50/Scroll90/...) é interna.
+  return META_INTERNAL_ONLY_EVENTS.has(eventName) || /^Scroll\d+$/.test(eventName);
 }
 
 export type MetaEventParams = {
